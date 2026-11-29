@@ -212,6 +212,8 @@ class NotifierManager:
         self._channel_specs: list[tuple[str, dict]] = []
         # 钉钉关键字（可选）：若群机器人启用“关键字”安全校验，则自动附加
         self._dingtalk_keywords: set[str] = set()
+        # Telegram 群组升级为超级群时：旧 chat_id -> 新 chat_id
+        self.telegram_migrations: dict[str, str] = {}
         self.policy = policy
 
     def add_channel(self, channel_type: str, config: dict):
@@ -381,11 +383,21 @@ class NotifierManager:
         else:
             raise ValueError(f"Unsupported notification channel: {ch_type}")
 
-    async def _send_telegram(self, config: dict, title: str, content: str):
+    async def _send_telegram(
+        self,
+        config: dict,
+        title: str,
+        content: str,
+        *,
+        allow_chat_migration: bool = True,
+    ):
         """Telegram Bot API（支持代理）
 
         先将正文转为纯文本并截断，再转义为 HTML，仅保留标题加粗。
         正文中的下划线等符号不会参与 Markdown 解析，截断也不会切开 HTML 实体。
+
+        群组升级为超级群后旧 chat_id 会失效，Telegram 会返回
+        `migrate_to_chat_id`；此时按官方要求改用新 chat_id 重发一次。
         """
         bot_token = config.get("bot_token", "")
         chat_id = config.get("chat_id", "")
@@ -431,7 +443,27 @@ class NotifierManager:
                 resp = await client.post(url, json=payload)
                 data = resp.json()
                 if not data.get("ok"):
-                    raise RuntimeError(f"Telegram API 错误: {data.get('description')}")
+                    description = str(data.get("description") or "")
+                    migrate_to = (data.get("parameters") or {}).get("migrate_to_chat_id")
+                    if migrate_to and allow_chat_migration:
+                        new_chat_id = str(migrate_to)
+                        logger.warning(
+                            "Telegram 群组已升级为超级群，旧 chat_id %s 失效，改用 %s 重发",
+                            chat_id,
+                            new_chat_id,
+                        )
+                        self.telegram_migrations[str(chat_id)] = new_chat_id
+                        return await self._send_telegram(
+                            {**config, "chat_id": new_chat_id},
+                            title,
+                            content,
+                            allow_chat_migration=False,
+                        )
+                    if migrate_to:
+                        raise RuntimeError(
+                            f"Telegram API 错误: {description}；请把 chat_id 改为 {migrate_to}"
+                        )
+                    raise RuntimeError(f"Telegram API 错误: {description}")
                 logger.info(f"Telegram 通知发送成功: {title}")
         except httpx.ConnectError as e:
             if proxy:
